@@ -90,6 +90,28 @@ internal sealed class BleMidiClient : IDisposable
     /// </summary>
     public event Action<ulong>? FullServiceDiscoveryNeeded;
 
+    /// <summary>
+    /// Optional host-supplied hint: given a device address, returns true if
+    /// proactive pairing (step 4a of the connect) is known to fail for this
+    /// device while the device works fine unbonded, so it should be skipped.
+    /// Null (default) = always attempt it. Reason: on a device that refuses
+    /// bonding (Korg Fisa Suprema, issue #8) the failed PairAsync costs ~25 s
+    /// and bounces the link on EVERY connect. The lazy pair-on-error path in
+    /// <see cref="EnableNotificationsAsync"/> still runs if the device turns
+    /// out to need an encrypted link after all.
+    /// </summary>
+    public Func<ulong, bool>? ShouldSkipProactivePairing;
+
+    /// <summary>
+    /// Raised after a successful connect with the outcome of proactive
+    /// pairing: true = the device ended up bonded, false = pairing failed but
+    /// the device connected unbonded anyway. Not raised when pairing was
+    /// skipped or not needed (already bonded). The host uses it to maintain
+    /// the <see cref="ShouldSkipProactivePairing"/> hint. Fires on a WinRT
+    /// thread-pool thread mid-connect — handlers must be quick and thread-safe.
+    /// </summary>
+    public event Action<ulong, bool>? ProactivePairingOutcome;
+
     private BluetoothLEDevice?  _device;
     private GattDeviceService?  _service;
     private GattCharacteristic? _characteristic;
@@ -448,13 +470,29 @@ internal sealed class BleMidiClient : IDisposable
             // Works pairing still completes in the background without UI,
             // so this costs ~100-500 ms on first connect and nothing on
             // subsequent connects (Windows caches the bond).
-            if (!await PairIfNeededAsync(bluetoothAddress, force: false).ConfigureAwait(false))
+            bool skipPairing = false;
+            if (!_device!.DeviceInformation.Pairing.IsPaired)
             {
-                // Not fatal: some devices work fine unbonded. Keep going;
-                // EnableNotificationsAsync still has a lazy-pair fallback
-                // if the CCCD write actually does return an auth error.
-                Log?.Invoke("Proactive pairing did not succeed — continuing without bond. " +
-                            "If MIDI IN is silently ignored by the device, that's why.");
+                try { skipPairing = ShouldSkipProactivePairing?.Invoke(bluetoothAddress) == true; }
+                catch { skipPairing = false; }
+            }
+            bool? proactivePaired = null;   // null = not attempted (already bonded, or skipped)
+            if (skipPairing)
+            {
+                Log?.Invoke("Skipping proactive pairing: this device has repeatedly refused to pair " +
+                            "but worked without it. It will still be paired if it asks for encryption.");
+            }
+            else if (!_device.DeviceInformation.Pairing.IsPaired)
+            {
+                proactivePaired = await PairIfNeededAsync(bluetoothAddress, force: false).ConfigureAwait(false);
+                if (proactivePaired == false)
+                {
+                    // Not fatal: some devices work fine unbonded. Keep going;
+                    // EnableNotificationsAsync still has a lazy-pair fallback
+                    // if the CCCD write actually does return an auth error.
+                    Log?.Invoke("Proactive pairing did not succeed — continuing without bond. " +
+                                "If MIDI IN is silently ignored by the device, that's why.");
+                }
             }
 
             // Step 4b+5: enable notifications, pairing lazily if the device
@@ -482,6 +520,16 @@ internal sealed class BleMidiClient : IDisposable
             Volatile.Write(ref _currentAddress, bluetoothAddress);
             ConnectionChanged?.Invoke(true);
             Log?.Invoke($"Connected. Max BLE write size = {_maxWriteSize} bytes.");
+
+            // Report whether the bond held, judged on the FINAL state: the
+            // lazy pair-on-error path may have bonded after all, which must
+            // count as success so the skip hint is never learned for a device
+            // that actually needs encryption.
+            if (proactivePaired is not null)
+            {
+                bool bonded = _device?.DeviceInformation.Pairing.IsPaired == true;
+                try { ProactivePairingOutcome?.Invoke(bluetoothAddress, bonded); } catch { }
+            }
             return true;
         }
         catch (Exception ex)

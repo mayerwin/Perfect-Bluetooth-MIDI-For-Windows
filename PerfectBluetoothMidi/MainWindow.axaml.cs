@@ -763,6 +763,32 @@ public partial class MainWindow : Window
             catch { /* persistence is best-effort; the connect already succeeded */ }
         };
 
+        // Per-device pairing hint (issue #8): a device that refuses to bond
+        // but works unbonded shouldn't pay a ~25 s failed pairing on every
+        // connect. Same threading rules as the discovery hint above.
+        _ble.ShouldSkipProactivePairing = addr =>
+        {
+            try
+            {
+                return (DeviceSettingsStore.Get(addr)?.ProactivePairingFailures ?? 0)
+                       >= DeviceSetting.SkipPairingAfterFailures;
+            }
+            catch { return false; }
+        };
+        _ble.ProactivePairingOutcome += (addr, bonded) =>
+        {
+            try
+            {
+                var existing = DeviceSettingsStore.Get(addr) ?? new DeviceSetting();
+                int next = bonded ? 0 : existing.ProactivePairingFailures + 1;
+                if (next == existing.ProactivePairingFailures) return;
+                existing.ProactivePairingFailures = next;
+                existing.LastSeenUtc = DateTime.UtcNow;
+                DeviceSettingsStore.Save(addr, existing);
+            }
+            catch { /* best-effort, as above */ }
+        };
+
         InitChannelCombo();
         _channelCombo.SelectionChanged += (_, _) => OnChannelComboChanged();
         _detectChannelBtn.Click += async (_, _) => await RunDetectAsync();
@@ -1417,7 +1443,6 @@ public partial class MainWindow : Window
     {
         public override string ToString() => Name;
     }
-
     /// <summary>
     /// Populates the "your DAW should open X" helper text under the port
     /// combo. For a UMP pair (names end with " (A)" / " (B)") the DAW uses
@@ -1824,6 +1849,8 @@ public partial class MainWindow : Window
             AppendLog("No loopback endpoint selected — pick one in card 1 or click Refresh.");
             return false;
         }
+        // Open() probes whether this port echoes our own output back to us
+        // (single-port loopbacks do) — see WinMMHostEndpoint remarks.
         var ep = new WinMMHostEndpoint(port.InputId, port.OutputId, port.Name);
         ep.Log += s => AppendLog($"[loopback] {s}");
         if (!ep.Open())

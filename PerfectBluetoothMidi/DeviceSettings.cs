@@ -43,6 +43,19 @@ public sealed class DeviceSetting
     /// </summary>
     public bool PreferFullServiceDiscovery { get; set; }
 
+    /// <summary>
+    /// Consecutive connects on which proactive pairing failed yet the device
+    /// connected fine unbonded (Korg Fisa Suprema, issue #8: every failed
+    /// PairAsync costs ~25 s and bounces the link). At
+    /// <see cref="SkipPairingAfterFailures"/> the connect path stops trying.
+    /// Requiring more than one keeps a single transient failure on a device
+    /// that DOES need a bond (FP-90X ignores MIDI IN unbonded, invisibly) from
+    /// disabling pairing for it. Reset to 0 whenever a bond succeeds.
+    /// </summary>
+    public int ProactivePairingFailures { get; set; }
+
+    public const int SkipPairingAfterFailures = 2;
+
     public DateTime LastSeenUtc { get; set; }
 }
 
