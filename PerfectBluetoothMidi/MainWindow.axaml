@@ -184,7 +184,7 @@
                     FontSize="11"
                     Margin="0,8,0,8"
                     IsVisible="False"
-                    ToolTip.Tip="Switch to the WMS App SDK virtual-device backend. The app will declare its own MIDI port on demand; no loopback to create."/>
+                    ToolTip.Tip="Switch to the Windows MIDI Services virtual-device backend. The app will declare its own MIDI port on demand; no loopback to create."/>
             <Button x:Name="RepairMidiServiceBtn"
                     Classes="link"
                     Content="Repair Windows MIDI Services to restore the virtual port (admin)…"

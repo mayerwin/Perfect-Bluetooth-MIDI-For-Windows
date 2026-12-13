@@ -15,16 +15,19 @@ namespace PerfectBluetoothMidi;
 ///                                       has WMS, including the in-box service
 ///                                       on Windows 11 24H2+.
 ///
-///   <see cref="WmsVirtualHostEndpoint"/>: declares a transient app-owned
-///                                       Virtual UMP Device via the new
-///                                       Windows MIDI Services SDK. The
-///                                       endpoint lives only while this app
-///                                       is running, so users don't need to
-///                                       set anything up beforehand. Requires
-///                                       the user to have installed the WMS
-///                                       App SDK Runtime (separate ~219 MB
-///                                       download from Microsoft's MIDI
-///                                       releases page).
+///   <see cref="WmsInboxVirtualHostEndpoint"/> and
+///   <see cref="WmsVirtualHostEndpoint"/>: declare a transient app-owned
+///                                       Virtual UMP Device. The endpoint
+///                                       lives only while this app is
+///                                       running, so users don't need to set
+///                                       anything up beforehand. The first
+///                                       uses the in-box Windows.Devices.Midi2
+///                                       API (Windows 11 25H2+, nothing to
+///                                       install); the second the legacy rc4
+///                                       App SDK, which needs Microsoft's
+///                                       separate SDK Runtime installed.
+///                                       Both implement
+///                                       <see cref="IVirtualHostEndpoint"/>.
 ///
 /// Lifetime model: the *caller* (typically <see cref="MainWindow"/>) owns
 /// the endpoint's open/close lifecycle, NOT the bridge. The bridge attaches
@@ -79,4 +82,23 @@ internal interface IHostMidiEndpoint : IDisposable
 
     /// <summary>Diagnostic log line. Routed to the activity panel / CLI stdout.</summary>
     event Action<string>? Log;
+}
+
+/// <summary>
+/// An app-owned Windows MIDI Services virtual device, from whichever API is
+/// available (see <see cref="WmsRuntime.Flavor"/>). Create through
+/// <see cref="Create"/> so callers never pick the implementation themselves.
+/// </summary>
+internal interface IVirtualHostEndpoint : IHostMidiEndpoint
+{
+    /// <summary>
+    /// The SDK call in flight inside Open(), or the last one that completed.
+    /// Read when Open() times out, to name the call that blocked.
+    /// </summary>
+    string LastOpenStep { get; }
+
+    static IVirtualHostEndpoint Create(string displayName) =>
+        WmsRuntime.Flavor == WmsRuntime.WmsFlavor.InBox
+            ? new WmsInboxVirtualHostEndpoint(displayName)
+            : new WmsVirtualHostEndpoint(displayName);
 }

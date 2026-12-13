@@ -24,19 +24,19 @@ browser attaches to.
 
 The bridge picks one of two host-side surfaces automatically:
 
-- **Virtual MIDI port** (preferred) — declared on the fly via the new WMS
-  App SDK. You just type the name your DAW will see; the port lives only
-  while this app runs. Requires the WMS App SDK Runtime to be installed
-  (one-time download, see [Setup](#one-time-setup)). Recommended by Microsoft
-  for app-to-app MIDI bridging.
+- **Virtual MIDI port** (preferred) — created on the fly through Windows
+  MIDI Services. You just type the name your DAW will see; the port lives
+  only while this app runs. **On Windows 11 25H2 or later this needs nothing
+  installed.** On older Windows 11 it needs Microsoft's WMS App SDK Runtime
+  (see [Setup](#one-time-setup)).
 
-- **Classic loopback endpoint** (fallback) — for users who don't have the
-  SDK Runtime installed. You create a Windows MIDI Services loopback once
-  in MIDI Settings, and the app pipes through it.
+- **Classic loopback endpoint** (fallback) — when the virtual port isn't
+  available. You create a Windows MIDI Services loopback once in MIDI
+  Settings, and the app pipes through it.
 
 ## Highlights
 
-- **Single-file ~22 MB exe** — no installer, no prerequisites. Self-contained
+- **Single-file ~25 MB exe** — no installer, no prerequisites. Self-contained
   + trimmed + compressed: the .NET 10 runtime is bundled, so it runs on a PC
   with no .NET installed at all.
 - **Genuinely portable** — everything the app writes goes into a
@@ -45,14 +45,15 @@ The bridge picks one of two host-side surfaces automatically:
   and your setup travels with you; delete both and nothing is left behind.
   (If the exe lives somewhere read-only such as `Program Files`, it falls
   back to `%AppData%\PerfectBluetoothMidi` and says so in the log.)
-- **Zero-setup virtual port** when the WMS App SDK Runtime is installed —
-  no MIDI Settings dance, no `midi loopback create`. Just type a name
+- **Zero-setup virtual port** on Windows 11 25H2+ (or older Windows 11 with
+  the WMS App SDK Runtime installed) — no MIDI Settings dance, no
+  `midi loopback create`. Just type a name
   ("BT-MIDI Bridge" by default), and your DAW sees a port with that name
   for as long as this app is running. Edit the name and click **Apply**
   while connected — the app disconnects, renames, and reconnects on its
   own; you don't lose the BLE link.
-- **Auto-fallback** to the legacy loopback flow if the SDK Runtime isn't
-  present. Switch between backends in-app at any time (the link in card 1
+- **Auto-fallback** to the legacy loopback flow if the virtual port isn't
+  available. Switch between backends in-app at any time (the link in card 1
   takes care of the disconnect / reconnect cycle for you).
 - **Auto-scan and reconnect at launch** (on by default). Quit the app
   while connected and the next launch picks the same device back up as
@@ -90,7 +91,7 @@ The bridge picks one of two host-side surfaces automatically:
 ## Download
 
 Grab the latest `PerfectBluetoothMidi.exe` from the
-[**Releases page**](../../releases). Single ~22 MB file — put it anywhere
+[**Releases page**](../../releases). Single ~25 MB file — put it anywhere
 and double-click. Nothing else to install: the .NET runtime is bundled
 inside the exe.
 
@@ -103,12 +104,29 @@ updater only replaces the exe.
 
 ## One-time setup
 
-### Recommended: install the WMS App SDK Runtime (skips the loopback step)
+### Windows 11 25H2 or later: nothing to set up
 
-If you install the **Windows MIDI Services App SDK Runtime and Tools**,
-this app can declare its own MIDI port on demand — no loopback to create,
-no MIDI Settings dance, no `midi loopback create`. Just launch the app and
-your DAW sees the port.
+Launch the app. Card 1 says **"Virtual MIDI port"**, and your DAW sees a
+port named `BT-MIDI Bridge` (change the name there and click **Apply**).
+Skip to [Using it](#using-it).
+
+This uses Microsoft's new in-box Windows MIDI Services API
+(`Windows.Devices.Midi2`). Until Windows ships its own copy, the app carries
+Microsoft's preview of it inside the exe (its interface is final, and
+Microsoft licenses it for apps to ship). When Windows includes the API, the
+app uses Windows' copy instead, with no action from you.
+
+You don't need Microsoft's Windows MIDI Services *Tools* for this app, but
+installing them is fine. If you do, follow Microsoft's instructions to
+uninstall the older "SDK Runtime and Tools" first; this app doesn't need it on
+25H2.
+
+### Older Windows 11: install the WMS App SDK Runtime (skips the loopback step)
+
+On Windows 11 before 25H2, installing the **Windows MIDI Services App SDK
+Runtime and Tools** lets this app declare its own MIDI port on demand. No
+loopback to create, no MIDI Settings dance, no `midi loopback create`. Just
+launch the app and your DAW sees the port.
 
 1. Go to [aka.ms/midi](https://aka.ms/midi) to grab the latest
    "Windows MIDI Services SDK Runtime and Tools" `.exe` for your
@@ -121,8 +139,8 @@ your DAW sees the port.
 
 ### Alternative: classic loopback endpoint (no SDK runtime needed)
 
-If you don't want to install the SDK Runtime, the app falls back
-automatically to the legacy loopback flow. The Windows MIDI Services
+If the virtual port isn't available, the app falls back automatically to
+the legacy loopback flow. The Windows MIDI Services
 *service* itself ships in-box with recent Windows 11 updates (24H2 / 25H2 /
 26H1), so this path works on a stock install — you just have to create the
 loopback yourself once.
@@ -157,7 +175,7 @@ launch when no loopback exists.)
 
 ## Using it
 
-### With the virtual-port backend (SDK Runtime installed)
+### With the virtual-port backend
 
 1. Launch `PerfectBluetoothMidi.exe`.
 
@@ -349,12 +367,15 @@ Test-sequence phases:
   somewhere read-only such as `Program Files`, they go to
   `%AppData%\PerfectBluetoothMidi` instead; the startup log says which.
 
-- **The app says "WMS App SDK runtime not detected".** That's expected if
-  you haven't installed the Windows MIDI Services SDK Runtime — the app
-  silently falls back to the loopback path. Either follow the [classic
-  loopback setup](#alternative-classic-loopback-endpoint-no-sdk-runtime-needed)
-  or install the SDK Runtime and Tools from
-  [aka.ms/midi](https://aka.ms/midi).
+- **The app says "WMS App SDK runtime not detected".** On Windows 11 before
+  25H2, that's expected if you haven't installed the Windows MIDI Services
+  SDK Runtime: the app falls back to the loopback path. Either follow the
+  [classic loopback setup](#alternative-classic-loopback-endpoint-no-sdk-runtime-needed)
+  or install the SDK Runtime and Tools from [aka.ms/midi](https://aka.ms/midi).
+  On 25H2 or later you should never see it (versions before 1.6.0 did, if
+  Microsoft's newer in-box MIDI tools were installed). If the app says it
+  "couldn't create a virtual MIDI port" instead, the Windows MIDI service is
+  in a bad state; restarting Windows clears it.
 
 - **"No loopback endpoint pairs found."** Loopback path only — no loopback
   exists yet. Run `midi loopback create --root-name "BT-MIDI Bridge"` (UMP
@@ -419,8 +440,10 @@ PerfectBluetoothMidi/
 ├── Bridge.cs                 # glue: BLE ⇄ IHostMidiEndpoint
 ├── IHostMidiEndpoint.cs      # interface — the host side of the bridge
 ├── WinMMHostEndpoint.cs      # legacy backend (WMS loopback via WinMM)
-├── WmsVirtualHostEndpoint.cs # preferred backend (WMS App SDK virtual UMP device)
-├── WmsRuntime.cs             # SDK init/detection + UMP ⇄ MIDI 1.0 helpers
+├── WmsInboxVirtualHostEndpoint.cs # preferred backend: virtual UMP device via the in-box API (25H2+)
+├── WmsVirtualHostEndpoint.cs # same via the legacy App SDK (older Windows 11 with the SDK Runtime)
+├── WmsInbox.cs               # in-box Windows.Devices.Midi2 probe
+├── WmsRuntime.cs             # backend detection + UMP ⇄ MIDI 1.0 helpers
 ├── BleMidiClient.cs          # BLE GATT client + TransmitChannel rewrite
 ├── BleMidiParser.cs          # BLE-MIDI 1.0 framing: decode + encode
 ├── ChannelDetector.cs        # N-notes-per-channel auto-detector
@@ -431,13 +454,23 @@ PerfectBluetoothMidi/
 └── Diag.cs                   # shared verbose-logging flag + hex helpers
 ```
 
-External NuGet packages: Avalonia 11, plus `Microsoft.Windows.Devices.Midi2`
-(the WMS App SDK projection). The latter is **not on nuget.org** — it's
-vendored from the [Microsoft MIDI GitHub releases](https://github.com/microsoft/MIDI/releases)
+External NuGet packages: Avalonia 11, `Microsoft.Windows.CsWinRT` (generates
+the .NET projection for the in-box API), and two Windows MIDI Services
+packages: `Windows.Devices.Midi2` (the in-box API) and
+`Microsoft.Windows.Devices.Midi2` (the legacy App SDK). Neither MIDI package
+is on nuget.org. Both are vendored from the
+[Microsoft MIDI GitHub releases](https://github.com/microsoft/MIDI/releases)
 into `nuget-packages/` and surfaced via a local `<add>` source in
 `NuGet.config`. To update: drop the new `.nupkg` in there, bump the
 `PackageReference Version` in `PerfectBluetoothMidi.csproj`, and re-run
 `dotnet restore`.
+
+**Preview API notice.** On Windows 11 25H2+, until Windows ships
+`Windows.Devices.Midi2` itself, this app bundles Microsoft's preview build of
+it (from the `inbox-preview-15` release, under its go-live licence). Its
+interface is locked for shipping. When Windows includes the API, the app
+uses Windows' copy automatically, and a later release will drop the bundled
+one.
 
 ## License
 

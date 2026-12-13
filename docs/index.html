@@ -328,7 +328,7 @@
     <div class="features">
       <div class="feature">
         <h3><span class="icon">⇄</span>Zero-setup virtual port</h3>
-        <p>If you have the WMS App SDK Runtime installed, the app declares its own MIDI port on demand — no loopback to create, no MIDI Settings dance. Just type a name. Falls back automatically to the classic loopback flow when the SDK Runtime isn't installed; switch backends in-app at any time, and the BLE link rides through the swap.</p>
+        <p>On Windows 11 25H2 or later, the app declares its own MIDI port on demand with nothing to install — no loopback to create, no MIDI Settings dance. Just type a name. (On older Windows 11 this needs the WMS App SDK Runtime.) Falls back automatically to the classic loopback flow when a virtual port isn't available; switch backends in-app at any time, and the BLE link rides through the swap.</p>
       </div>
 
       <div class="feature">
@@ -387,7 +387,7 @@
       <div class="step">
         <div>
           <h3>Install Windows MIDI Services <small>(in-box on Windows 11 24H2+)</small></h3>
-          <p>The WMS service itself ships with recent Windows 11 updates. <strong>Strongly recommended:</strong> also install the <a href="https://aka.ms/midi">Windows MIDI Services SDK Runtime and Tools</a> — once it's installed, this app skips the loopback step and creates its own MIDI port on demand.</p>
+          <p>The WMS service itself ships with recent Windows 11 updates. <strong>On Windows 11 25H2 or later there is nothing to install:</strong> the app creates its own MIDI port. On older Windows 11, install the <a href="https://aka.ms/midi">Windows MIDI Services SDK Runtime and Tools</a> to get the same, or create a loopback.</p>
         </div>
       </div>
 
@@ -400,7 +400,7 @@
 
       <div class="step">
         <div>
-          <h3>Choose your port name <small>(or pick a loopback if you skipped the SDK Runtime)</small></h3>
+          <h3>Choose your port name <small>(or pick a loopback if no virtual port is available)</small></h3>
           <p>Card 1 shows either a <strong>Virtual MIDI port</strong> name field (default <code>BT-MIDI Bridge</code>) or a loopback dropdown. Type a name and click Apply, or pick an existing loopback. (If you took the loopback path: open <strong>MIDI Settings</strong> → <strong>Create loopback pair</strong> → root name <code>BT-MIDI Bridge</code>, or run <code>midi loopback create --root-name "BT-MIDI Bridge"</code>. The app will offer to do this automatically on first run.)</p>
         </div>
       </div>

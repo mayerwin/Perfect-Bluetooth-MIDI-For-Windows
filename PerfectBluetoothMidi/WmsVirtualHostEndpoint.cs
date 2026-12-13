@@ -22,7 +22,7 @@ namespace PerfectBluetoothMidi;
 /// every inbound/outbound message goes through the encoding helpers in
 /// <see cref="WmsRuntime"/>.
 /// </summary>
-internal sealed class WmsVirtualHostEndpoint : IHostMidiEndpoint
+internal sealed class WmsVirtualHostEndpoint : IVirtualHostEndpoint
 {
     private readonly object _gate = new();
     private MidiSession? _session;

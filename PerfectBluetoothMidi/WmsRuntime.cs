@@ -42,6 +42,30 @@ internal static class WmsRuntime
         get { lock (_gate) return _available; }
     }
 
+    /// <summary>Which API made <see cref="IsAvailable"/> true.</summary>
+    public enum WmsFlavor { None, InBox, AppSdk }
+
+    private static WmsFlavor _flavor;
+
+    /// <summary>
+    /// <see cref="WmsFlavor.InBox"/>: the in-box <c>Windows.Devices.Midi2</c>
+    /// API (use <see cref="WmsInboxVirtualHostEndpoint"/>).
+    /// <see cref="WmsFlavor.AppSdk"/>: the legacy rc4 App SDK runtime (use
+    /// <see cref="WmsVirtualHostEndpoint"/>). None until a probe succeeds.
+    /// </summary>
+    public static WmsFlavor Flavor
+    {
+        get { lock (_gate) return _flavor; }
+    }
+
+    /// <summary>
+    /// Windows 11 25H2 (build 26200) or later. Below that the in-box API is
+    /// not supported, and its go-live licence forbids shipping it to those
+    /// builds, so it is never touched there and the App SDK (or loopback) is
+    /// the only route.
+    /// </summary>
+    public static bool IsInBoxCapableOs => Environment.OSVersion.Version.Build >= 26200;
+
     /// <summary>
     /// Human-readable reason init failed, or null if it hasn't been attempted
     /// yet or succeeded. Used by the UI to surface "install the SDK runtime
@@ -119,6 +143,26 @@ internal static class WmsRuntime
                 // how we find out which one did it. Don't collapse these
                 // into a single "initialising…" line.
                 StartupTrace.Begin(StartupTrace.PhaseWmsSdkInit);
+
+                // Preferred: the in-box API. On 25H2+ it needs nothing
+                // installed, and it is what Microsoft now ships: installing
+                // their current MIDI tools REQUIRES uninstalling the rc4
+                // runtime first, after which the App SDK initializer below
+                // simply returns null (issue #4). Only if it fails do we try
+                // the legacy App SDK, for 25H2+ machines that still have rc4.
+                string? inboxFailure = null;
+                if (IsInBoxCapableOs)
+                {
+                    inboxFailure = WmsInbox.TryInitialize(log);
+                    if (inboxFailure is null)
+                    {
+                        _flavor = WmsFlavor.InBox;
+                        _available = true;
+                        return true;
+                    }
+                    log?.Invoke($"In-box Windows MIDI Services API unavailable: {inboxFailure}. Trying the older App SDK runtime…");
+                }
+
                 if (Diag.Verbose) log?.Invoke("WMS SDK: creating the desktop app SDK initializer…");
                 // The Create() / InitializeSdkRuntime() / EnsureServiceAvailable()
                 // sequence is what the official sample uses. It loads the WMS
@@ -129,7 +173,11 @@ internal static class WmsRuntime
                 var initializer = Microsoft.Windows.Devices.Midi2.Initialization.MidiDesktopAppSdkInitializer.Create();
                 if (initializer is null)
                 {
-                    _failureReason = "MidiDesktopAppSdkInitializer.Create returned null (SDK runtime not installed?).";
+                    _failureReason = inboxFailure is null
+                        ? "MidiDesktopAppSdkInitializer.Create returned null (SDK runtime not installed?)."
+                        // On 25H2+ the App SDK is only the fallback; the
+                        // in-box failure is the one worth reporting.
+                        : $"In-box API: {inboxFailure}; the older App SDK runtime isn't installed either.";
                     log?.Invoke(_failureReason);
                     return false;
                 }
@@ -150,6 +198,7 @@ internal static class WmsRuntime
                     return false;
                 }
                 _initializer = initializer;
+                _flavor = WmsFlavor.AppSdk;
                 _available = true;
                 log?.Invoke("Windows MIDI Services App SDK runtime initialised.");
                 return true;

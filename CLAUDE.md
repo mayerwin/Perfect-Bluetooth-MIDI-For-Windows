@@ -11,12 +11,22 @@ follows the Apple 2015 BLE-MIDI 1.0 spec.
 
 Two host-side backends, picked at startup by `WmsRuntime.EnsureInitialized`:
 
-  - **Virtual** (preferred) — declares an app-owned UMP virtual device via
-    the WMS App SDK (`Microsoft.Windows.Devices.Midi2.Endpoints.Virtual.
-    MidiVirtualDeviceManager.CreateVirtualDevice`). No pre-flight loopback
-    setup; the endpoint lives only while the app runs. **Requires** the WMS
-    App SDK Runtime and Tools to be installed on the machine — separate
-    ~219 MB download from <https://aka.ms/midi>.
+  - **Virtual** (preferred) — declares an app-owned UMP virtual device. No
+    pre-flight loopback setup; the endpoint lives only while the app runs.
+    Two implementations behind `IVirtualHostEndpoint`, chosen by
+    `WmsRuntime.Flavor`:
+      - *In-box* (`WmsInboxVirtualHostEndpoint`, since v1.6.0) — the in-box
+        `Windows.Devices.Midi2` API, Windows 11 25H2+ (build >= 26200) only.
+        Nothing to install: the virtual-device transport is already in the
+        in-box service, and the API DLL is bundled inside our exe until
+        Windows ships it. Tried FIRST.
+      - *App SDK* (`WmsVirtualHostEndpoint`) — the legacy rc4 App SDK
+        (`Microsoft.Windows.Devices.Midi2.Endpoints.Virtual`). Needs the
+        separate ~219 MB "SDK Runtime and Tools" from <https://aka.ms/midi>.
+        The only virtual route below 25H2. Microsoft's current tools tell
+        users to UNINSTALL this runtime, so never recommend it on 25H2+.
+    The two classes are deliberate near-copies (same API shape, different
+    namespaces/types); keep them in step. Differences are marked "In-box:".
 
   - **Loopback** (fallback) — legacy path used when the SDK runtime isn't
     installed (or the user explicitly opted in via
@@ -39,11 +49,17 @@ Flow:
     PerfectBluetoothMidi.sln
     BUILD.bat                      ← dotnet publish wrapper → dist\PerfectBluetoothMidi.exe
     NuGet.config                   ← + local-feed entry pointing at nuget-packages/
-    nuget-packages/                ← vendored Microsoft.Windows.Devices.Midi2.*.nupkg
-                                     (the WMS App SDK is NOT on nuget.org —
-                                      see GitHub releases). Update by dropping
-                                      the new .nupkg in and bumping the
-                                      PackageReference Version in the .csproj.
+    nuget-packages/                ← vendored MIDI nupkgs: Microsoft.Windows.Devices.Midi2
+                                     (legacy App SDK) and Windows.Devices.Midi2
+                                     (in-box API). Neither is on nuget.org —
+                                     see GitHub releases. Update by dropping
+                                     the new .nupkg in and bumping the
+                                     PackageReference Version in the .csproj.
+                                     STRIP the .pdb files from a new
+                                     Windows.Devices.Midi2 nupkg first: the
+                                     original is 106 MB, over GitHub's
+                                     100 MB file limit (it's unsigned, so
+                                     that's safe).
     README.md
     LICENSE
     docs/                          ← GitHub Pages static site
@@ -59,8 +75,12 @@ Flow:
         Bridge.cs                  ← glue: BLE ⇄ IHostMidiEndpoint
         IHostMidiEndpoint.cs       ← interface — the host side of the bridge
         WinMMHostEndpoint.cs       ← legacy backend (WMS loopback via WinMM)
-        WmsVirtualHostEndpoint.cs  ← preferred backend (WMS virtual UMP device)
-        WmsRuntime.cs              ← SDK init/detection + UMP ⇄ MIDI 1.0 helpers
+        WmsInboxVirtualHostEndpoint.cs ← preferred backend: virtual UMP device
+                                     via the in-box Windows.Devices.Midi2 API
+        WmsVirtualHostEndpoint.cs  ← same via the legacy rc4 App SDK
+        WmsInbox.cs                ← in-box API probe (MidiApi.EnsureServiceAvailable)
+        WmsRuntime.cs              ← backend detection (in-box, then App SDK)
+                                     + UMP ⇄ MIDI 1.0 helpers
         ChannelDetector.cs         ← N-ascending-notes-per-channel auto-detector
         AppPaths.cs                ← where every written file lives: portable
                                      PerfectBluetoothMidi.data folder next to
@@ -208,13 +228,34 @@ The exe is `dist\PerfectBluetoothMidi.exe`. No args = GUI; any recognised CLI fl
   `dotnet publish -p:EnableSelfUpdate=false` so the self-update code is *absent*
   (Store policy forbids apps that update outside the Store), leaving the gear
   flyout with just the theme selector.
-- **WMS App SDK detection**: lives in `WmsRuntime.EnsureInitialized` and is
-  cached for the process lifetime — first call tries `Microsoft.Windows.
-  Devices.Midi2.Initialization.MidiDesktopAppSdkInitializer.Create()`, then
-  `InitializeSdkRuntime()`, then `EnsureServiceAvailable()`. If any step
+- **WMS detection**: lives in `WmsRuntime.EnsureInitialized` and is
+  cached for the process lifetime. On 25H2+ it first tries the in-box API
+  (`WmsInbox.TryInitialize` → `MidiApi.EnsureServiceAvailable()`; there is no
+  initializer object any more). If that fails, or below 25H2, it tries the
+  App SDK: `MidiDesktopAppSdkInitializer.Create()`, then
+  `InitializeSdkRuntime()`, then `EnsureServiceAvailable()`. If everything
   fails, the failure reason is cached and we fall back to the loopback
-  backend. Don't call any WMS SDK API outside `WmsVirtualHostEndpoint` /
-  `WmsRuntime` without first checking `WmsRuntime.IsAvailable` — the JIT
+  backend. Never touch the in-box types below build 26200: the API is
+  unsupported there and its go-live licence forbids shipping it to those
+  builds (`WmsRuntime.IsInBoxCapableOs` is the gate).
+- **How the bundled in-box API is found** (verified 2026-12-13): the
+  `Windows.Devices.Midi2` package ships the native DLL plus a `.winmd`, but
+  no .NET projection; `Microsoft.Windows.CsWinRT` 2.2 generates one into our
+  assembly (`CsWinRTIncludes`). The DLL is a native library, so
+  `IncludeNativeLibrariesForSelfExtract` bundles it into the single-file exe
+  and CsWinRT's fallback activation finds it there. `RoGetActivationFactory`
+  is tried first, so once Windows has its own copy, that one wins
+  (`MidiApi.IsSystemProvided()` reports which; we log it, partly because the
+  licence asks us to tell users when they run the preview). The package's
+  `.pri` (English error strings only; the API works without it) is deleted
+  from the publish dir by a target in the csproj, and its 137 MB of `.pdb`
+  files are stripped from our vendored nupkg.
+  The rc4 projection coexists with the CsWinRT 2.2 runtime; both paths
+  passed a bidirectional MIDI test (notes, CC, pitch bend, program change,
+  multi-packet SysEx).
+- **Don't call any WMS API** outside the two virtual endpoint classes,
+  `WmsInbox` and `WmsRuntime` without first checking
+  `WmsRuntime.IsAvailable` (and, for in-box types, `Flavor`) — the JIT
   will happily resolve the managed projection types on a machine without
   the runtime, but the *first* call into the runtime native DLLs will throw.
 - **UMP &lt;-&gt; MIDI 1.0**: `WmsRuntime.Midi1ToUmp` and
@@ -305,120 +346,73 @@ Time-triggered work Claude should re-check and propose to the user when the
 conditions below are met. Each item states what was true when it was written,
 so a later session can tell what actually changed instead of re-deriving it.
 
-- **Port to the in-box MIDI API (`Windows.Devices.Midi2`)** — *re-check any
-  session after 2026-10-01, or any session that touches `WmsRuntime.cs` /
-  `WmsVirtualHostEndpoint.cs` / the `Microsoft.Windows.Devices.Midi2` package
-  reference.*
+- **Retire the bundled in-box API DLL once Windows ships it** — *re-check any
+  session after 2027-01-01, or any session that touches `WmsRuntime.cs`,
+  `WmsInbox.cs`, either virtual endpoint class, or the MIDI package
+  references.*
 
-  **What is happening.** Microsoft is moving the WinRT MIDI API out of the
-  separately-installed App SDK and into Windows itself ("we've decided to put
-  the WinRT API/SDK into Windows, to simplify everything about using it").
-  The App SDK line stopped at `rc-4` (2026-04-12, `1.0.17-rc.4.25`, what we
-  pin). Development moved to `inbox-dev-preview-1..4` (2026-07-14 to
-  2026-08-06, latest `0.99.44-devpreview.4`), targeted to ship in Windows
-  "this fall" (2026). Findings below are as of **2026-08-24**.
+  **State as of 2026-12-13.** The in-box port shipped in v1.6.0 (issue #4,
+  where a user who had installed Microsoft's current tools, and so had
+  uninstalled the rc4 runtime as Microsoft instructs, could not get a virtual
+  port at all). It builds against `Windows.Devices.Midi2`
+  `0.99.107-preview.15` from release `inbox-preview-15`, vendored in
+  `nuget-packages/`. Microsoft locked that ABI for shipping in Windows
+  (compatible back to preview 11); `inbox-preview-16` (2026-12-07) changed no
+  API or transports. Windows itself did NOT yet carry
+  `Windows.Devices.Midi2.dll` in System32 (checked on build 26300), so every
+  25H2+ user runs our bundled copy.
 
-  **Why we care more than most apps.** The in-box release removes the ~219 MB
-  "SDK Runtime and Tools" prerequisite. That single requirement is why this
-  app has two backends at all: `DetectAndApplyBackend`, the loopback
-  fallback, `LoopbackSetupDialog`, the "Install the WMS App SDK Runtime…"
-  link and a chunk of README exist to work around it. In-box, the virtual
-  port works on a stock machine and the loopback path becomes legacy support.
+  **Go-live licence obligations we accepted** (preview 11 notes, carried
+  forward): (1) a way to remove the bundled binaries once Windows has them,
+  and to keep up with previews; (2) update to newer previews; (3) tell users
+  we use a preview API (log line in `WmsInbox` + README "Preview API
+  notice"); (4) never ship it below Windows 11 25H2 (`IsInBoxCapableOs`);
+  (5) file bugs upstream; (6) when the 1.0 API is in Windows, release a build
+  against it and tell users.
 
-  **The app is NOT obsoleted by this.** The dev-preview notes list what did
-  not make the in-box cut: "preview transports including Network MIDI 2.0,
-  BLE MIDI 1.0/2.0, and the patch bay". Windows MIDI Services still ships
-  with no native BLE-MIDI transport, so the bridge is still needed. A native
-  BLE transport IS on their roadmap and is the thing that would eventually
-  retire this project — see the watch item below.
-
-  **Why we had NOT ported as of 2026-08-24** (verify each is still true
-  before starting; any one of them still holding is a reason to wait):
-  1. *Licensing forbids shipping it.* The dev preview's "Customer Preview"
-     tier allows distribution only in an app with an enforced expiry no later
-     than 2026-12-01. A GitHub release built on these binaries would violate
-     that.
-  2. *No C# projection.* "There's no projection for .NET distributed with the
-     binaries here. You must use CSWinRT 2.2.x to generate the projections
-     from the `.winmd`" — and the author reported CSWinRT 3.0 preview not
-     working. Once the metadata is in the Windows SDK we get the projection
-     free via the `Microsoft.Windows.SDK.NET.dll` our TFM already references,
-     which turns most of the port into a rename. Note their warning that "the
-     Windows SDK may lag some time behind the implementation binaries going
-     into Windows".
-  3. *ABI not locked.* They are explicitly soliciting breaking-change
-     feedback "before these go into Windows and get locked-down".
-
-  **Steps when re-checking**:
-  1. `gh release list --repo microsoft/MIDI --limit 8` — has an in-box /
-     non-preview release appeared, or newer dev previews?
-  2. `gh release view <newest-inbox-tag> --repo microsoft/MIDI --json body`
-     — re-read the namespace table and the "Known SDK Issues" list.
-  3. Check whether the installed Windows build actually has the API:
-     `Windows.Foundation.Metadata.ApiInformation.IsTypePresent("Windows.Devices.Midi2.MidiApi")`.
-  4. Re-verify the three blockers above.
-
-  **What the port actually involves** (inventoried 2026-08-24 against our
-  real API surface, which is small):
-  - *The initializer is deleted outright.* "There is no more COM initializer
-    because no special logic is required to load the SDK runtime. Similarly,
-    there's no SDK Update functionality, or versioning."
-    `MidiDesktopAppSdkInitializer.Create()` → `InitializeSdkRuntime()` →
-    `EnsureServiceAvailable()` collapses to a static
-    `MidiApi.EnsureServiceAvailable()` plus `ApiInformation.IsTypePresent`
-    for detection. `WmsRuntime.EnsureInitialized` shrinks to a few lines.
-    Keep the `StartupTrace` breadcrumb around it anyway.
-  - *Namespaces move*, including `Endpoints` → `Transports`:
-    `Microsoft.Windows.Devices.Midi2.Endpoints.Virtual` →
-    `Windows.Devices.Midi2.Transports.Virtual`; core types
-    (`MidiSession`, `MidiEndpointConnection`, `MidiGroup`, `MidiClock`,
-    `MidiFunctionBlock`, …) drop the `Microsoft.` prefix; message utilities
-    move to `Windows.Devices.Midi2.Utilities.Messages`.
-  - *Does NOT affect us, despite filling their changelog*: the
-    `MidiLoopback*Result` → `*Response` and `MidiBasicLoopbackEndpointManager`
-    → `MidiBasicLoopbackManager` renames, because our loopback backend goes
-    through WinMM, not the SDK loopback API. Nor do the removed utilities
-    (`MidiRuntimeRelease`, `MidiRuntimeUpdateUtility`, `RuntimeInformation`),
-    which we never used — `UpdateService.cs` is our own.
-  - *The real design decision is not the port.* It is that three
-    configurations must coexist for a while: in-box virtual (new Windows),
-    App-SDK virtual (24H2/25H2 with the runtime installed), and loopback.
-    `TargetFramework` would move to the Windows SDK carrying
-    `Windows.Devices.Midi2` while `SupportedOSPlatformVersion` stays at
-    10.0.19041.0, so every in-box call needs an `IsTypePresent` guard.
-    `WmsRuntime.IsAvailable` + loopback fallback is already the right shape;
-    only the probe body changes. Discuss the backend matrix with the user
-    before writing code.
+  **Steps when re-checking:**
+  1. `gh release list --repo microsoft/MIDI --limit 8`: a newer API NuGet
+     package? A non-preview / in-Windows release? Read its notes for API and
+     "Known issues".
+  2. Is the API in Windows yet? `ls /c/Windows/System32 | grep -i
+     Windows.Devices.Midi2`, or `ApiInformation.IsTypePresent(
+     "Windows.Devices.Midi2.MidiApi")`, or the app's own log line ("using
+     the API built into Windows").
+  3. Newer API package only: tell the user and let them decide (obligation
+     2 argues for bumping; re-run the bidirectional MIDI test after).
+  4. Once the metadata is in the Windows SDK our TFM references: drop the
+     `Microsoft.Windows.CsWinRT` and `Windows.Devices.Midi2` references, the
+     vendored nupkg, the `NuGet.config` mapping line and the
+     `DropMidi2SidecarFiles` target, and bump the TFM. Note Microsoft's
+     warning that "the Windows SDK may lag some time behind the
+     implementation binaries going into Windows": keep the bundled copy
+     until the SDK catches up, since it yields to Windows' copy anyway.
+  5. Separately, ask the user whether the rc4 backend (`WmsVirtualHostEndpoint`
+     + its nupkg) is still worth keeping. It only serves Windows 11 before
+     25H2 with the rc4 runtime installed; Microsoft already calls 24H2
+     unsupported for the API.
 
 - **Watch for a native BLE-MIDI transport in Windows MIDI Services** — *check
   whenever re-checking the item above.* This is the one upstream change that
-  would make this app redundant. As of 2026-08-24 it is named only as a
-  not-yet-shipped "preview transport", with nothing in `microsoft/MIDI`
-  issues suggesting it is imminent. If it ships, tell the user plainly rather
-  than quietly continuing to build features on top of a bridge Windows no
-  longer needs.
+  would make plain "get my BLE device into a DAW" no longer this app's job.
+  As of 2026-12-13 Microsoft's BLE MIDI 1.0 transport is in their separate
+  preview "Transports" installer (`1.0.57-preview.16`), described as "the
+  versions that will ship in Windows", but it was not on a stock Windows
+  install (no `Midi2.BluetoothMidiTransport.dll` in System32 on build 26300).
+  When it ships in Windows, tell the user plainly rather than quietly
+  building features on top of a bridge Windows no longer needs. The
+  differentiators worth keeping are listed in the memory note on the BLE
+  transport.
 
-- **Drop the vendored WMS SDK nupkg** — *check on any session that touches
-  package deps.* The App SDK (`Microsoft.Windows.Devices.Midi2`) is pinned to
-  `1.0.17-rc.4.25`, vendored in `nuget-packages/`, resolved via a local NuGet
-  source in `NuGet.config`.
-
-  **This item's original premise is dead.** It used to say "wait for
-  Microsoft to publish a stable to nuget.org, then delete the vendored
-  package". Confirmed 2026-08-24: `microsoft.windows.devices.midi2` still
-  404s on nuget.org, and the package is being *superseded* by the in-box
-  `Windows.Devices.Midi2` rather than finished, so a stable may never appear.
-  Do not wait for one. The vendored nupkg goes away as part of the in-box
-  port above, not before.
-  - *If a newer App SDK RC appears*: don't auto-bump. RC-to-RC ABI breaks
-    have happened (rc-3 → rc-4 changed loopback result types) and bumping
-    also forces the user to install the matching SDK Runtime. Tell the user
-    and let them decide.
-  - *When the in-box port lands*: delete `nuget-packages/`, remove the
-    `local-wms-sdk` entry from `NuGet.config` (both `<packageSources>` and
-    `<packageSourceMapping>`), drop the `PackageReference`, and strip the
-    "not on nuget.org / vendored" prose from this file and `README.md`.
-    Verify `dotnet build -c Release` and `.\BUILD.bat` still pass.
+- **Vendored MIDI nupkgs** — *check on any session that touches package
+  deps.* `nuget-packages/` holds two packages, neither on nuget.org (both
+  confirmed 404 there): `Microsoft.Windows.Devices.Midi2` `1.0.17-rc.4.25`
+  (legacy App SDK, superseded and never going to get a stable) and
+  `Windows.Devices.Midi2` `0.99.107-preview.15` (in-box API). Both resolve
+  through the `local-wms-sdk` source and its `packageSourceMapping` patterns
+  in `NuGet.config`. Don't auto-bump either: RC-to-RC ABI breaks have
+  happened on the App SDK, and a newer rc forces users to reinstall the
+  matching runtime. They go away per the item above.
 
 ## Preferred workflow
 

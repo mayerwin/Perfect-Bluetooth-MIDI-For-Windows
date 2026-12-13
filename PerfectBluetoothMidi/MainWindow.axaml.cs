@@ -107,7 +107,7 @@ public partial class MainWindow : Window
     private readonly Bridge        _bridge;
     /// <summary>
     /// Active host backend, picked at startup by <see cref="DetectAndApplyBackend"/>.
-    /// "Virtual" → use <see cref="WmsVirtualHostEndpoint"/>.
+    /// "Virtual" → use an <see cref="IVirtualHostEndpoint"/> (in-box API or legacy App SDK).
     /// "Loopback" → use <see cref="WinMMHostEndpoint"/> over a pre-existing
     /// WMS loopback endpoint.
     /// </summary>
@@ -119,7 +119,7 @@ public partial class MainWindow : Window
     /// before any BLE device is connected) and disposed when leaving Virtual
     /// mode or quitting. <c>null</c> in Loopback mode.
     /// </summary>
-    private WmsVirtualHostEndpoint? _virtualEndpoint;
+    private IVirtualHostEndpoint? _virtualEndpoint;
 
     /// <summary>
     /// Endpoint passed to the bridge for the current BLE session. In
@@ -2088,7 +2088,7 @@ public partial class MainWindow : Window
                 await Task.Delay(delaysMs[attempt]).ConfigureAwait(true);
             }
 
-            var ep = new WmsVirtualHostEndpoint(name);
+            var ep = IVirtualHostEndpoint.Create(name);
             ep.Log += s => AppendLog($"[virtual] {s}");
             // Breadcrumb around the SDK call for the same reason as the probe
             // itself: Open() goes native, and a fail-fast in there leaves no
@@ -2385,7 +2385,7 @@ public partial class MainWindow : Window
         }
         else if (preferred == "Virtual" && !wmsAvailable)
         {
-            AppendLog("Backend pinned to 'Virtual' but the WMS App SDK runtime is not available. " +
+            AppendLog("Backend pinned to 'Virtual' but Windows MIDI Services can't create a virtual port here. " +
                       $"Reason: {WmsRuntime.FailureReason}. " +
                       "Falling back to the legacy loopback path for this session.");
             _activeBackend = "Loopback";
@@ -2405,11 +2405,21 @@ public partial class MainWindow : Window
                               "Your SDK runtime install is almost certainly fine. " +
                               "Click 'Use a virtual MIDI port instead…' above to try it again now.");
                 }
+                else if (WmsRuntime.IsInBoxCapableOs)
+                {
+                    // 25H2+: the in-box API is bundled, so "install the
+                    // runtime" would be wrong advice (and Microsoft's current
+                    // tools require REMOVING the old runtime). Something is
+                    // genuinely wrong with the MIDI service; say what.
+                    AppendLog($"Couldn't create a virtual MIDI port ({WmsRuntime.FailureReason}) — using the " +
+                              "loopback path. Restarting Windows usually clears a stuck MIDI service.");
+                }
                 else
                 {
                     AppendLog("WMS App SDK runtime not detected — using the legacy loopback path. " +
                               "Install the WMS SDK Runtime and Tools from https://aka.ms/midi to " +
-                              "let this app create its own MIDI port (no loopback setup needed).");
+                              "let this app create its own MIDI port (no loopback setup needed). " +
+                              "On Windows 11 25H2 or later nothing needs installing.");
                 }
             }
         }
@@ -2420,7 +2430,10 @@ public partial class MainWindow : Window
             : prefs.VirtualPortName;
 
         ApplyBackendVisibility();
-        AppendLog($"Active backend: {(_activeBackend == "Virtual" ? "WMS App SDK virtual device" : "WMS loopback (WinMM)")}.");
+        string virtualKind = WmsRuntime.Flavor == WmsRuntime.WmsFlavor.InBox
+            ? "Windows MIDI Services virtual device (in-box API)"
+            : "Windows MIDI Services virtual device (App SDK runtime)";
+        AppendLog($"Active backend: {(_activeBackend == "Virtual" ? virtualKind : "WMS loopback (WinMM)")}.");
 
         // Open or close the long-lived virtual endpoint to match the active
         // backend. In Virtual mode this makes the port visible to DAWs
@@ -2544,7 +2557,11 @@ public partial class MainWindow : Window
         bool sdkAvailable = WmsRuntime.IsAvailable;
         bool probeSkipped = WmsRuntime.ProbeSkipped;
         _useVirtualInsteadBtn.IsVisible = !virtualMode && (sdkAvailable || probeSkipped);
-        _installSdkRuntimeBtn.IsVisible = !virtualMode && !sdkAvailable && !probeSkipped;
+        // Never on 25H2+: the in-box API ships inside this exe there, and the
+        // runtime this button points to is the one Microsoft now tells people
+        // to uninstall. Offering it would make things worse.
+        _installSdkRuntimeBtn.IsVisible = !virtualMode && !sdkAvailable && !probeSkipped &&
+                                          !WmsRuntime.IsInBoxCapableOs;
         // Only meaningful once we have actually seen the service refuse to
         // create a port; offering it otherwise invites people to restart a
         // system service for no reason.

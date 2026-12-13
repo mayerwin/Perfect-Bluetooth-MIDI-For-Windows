@@ -88,7 +88,46 @@
          startup to detect the runtime; if absent, it falls back to the
          legacy WMS-loopback UX (which only needs the in-box service). -->
     <PackageReference Include="Microsoft.Windows.Devices.Midi2" Version="1.0.17-rc.4.25" />
+
+    <!-- The in-box Windows MIDI Services API (Windows.Devices.Midi2), the
+         successor to the App SDK above. Preferred on Windows 11 25H2+, where
+         it needs no separate runtime install: the virtual-device transport is
+         already in the in-box service. Vendored in nuget-packages/ (it is not
+         on nuget.org either), from github.com/microsoft/MIDI release
+         inbox-preview-15, whose ABI Microsoft has locked for shipping in
+         Windows, under that release's "go-live" licence.
+
+         Until Windows itself carries Windows.Devices.Midi2.dll, the package's
+         copy is bundled INTO the single-file exe (it is a native library, so
+         IncludeNativeLibrariesForSelfExtract covers it) and CsWinRT finds it
+         there. Once Windows has its own copy, activation uses that one
+         (MidiApi.IsSystemProvided() reports which). Verified 2026-12-13.
+
+         The package ships no .NET projection on purpose ("this is also how it
+         will work in-box"); CsWinRT generates one for just this namespace into
+         our assembly. When the metadata lands in the Windows SDK, drop both
+         references and the projection comes with the TFM instead. -->
+    <PackageReference Include="Microsoft.Windows.CsWinRT" Version="2.2.0" />
+    <PackageReference Include="Windows.Devices.Midi2" Version="0.99.107-preview.15" />
   </ItemGroup>
+
+  <PropertyGroup>
+    <CsWinRTIncludes>Windows.Devices.Midi2</CsWinRTIncludes>
+  </PropertyGroup>
+
+  <!-- The in-box API package drops its .pri (and, in Microsoft's original
+       package, a 137 MB .pdb) next to the published exe. Neither belongs in
+       a single-file portable app: the .pdb is debug symbols, and the .pri
+       only carries English error strings, which the API works without
+       (verified). Keep dist\ to the one exe.
+       The vendored copy in nuget-packages/ has its .pdb files stripped: the
+       original nupkg is 106 MB, over GitHub's 100 MB file limit. Strip them
+       again when vendoring a newer version (the package is unsigned, so this
+       is safe). -->
+
+  <Target Name="DropMidi2SidecarFiles" AfterTargets="Publish">
+    <Delete Files="$(PublishDir)Windows.Devices.Midi2.pdb;$(PublishDir)Windows.Devices.Midi2.pri" />
+  </Target>
 
   <ItemGroup>
     <!-- Avalonia's SDK integration auto-globs *.axaml into AvaloniaResource,
