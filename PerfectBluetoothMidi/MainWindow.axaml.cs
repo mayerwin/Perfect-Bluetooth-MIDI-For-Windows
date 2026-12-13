@@ -1818,7 +1818,10 @@ public partial class MainWindow : Window
             return;
         }
 
-        AppendLog($"Bridging '{pick.name}' ⇄ {(_activeBackend == "Virtual" ? "virtual port" : "loopback endpoint")} '{_bridgeEndpoint.DisplayName}'. " +
+        // Some devices advertise without a name; once connected, the
+        // device's own name is available, so prefer it over "(unnamed)".
+        string shownName = pick.name == "(unnamed)" ? (_ble.ConnectedDeviceName ?? pick.name) : pick.name;
+        AppendLog($"Bridging '{shownName}' ⇄ {(_activeBackend == "Virtual" ? "virtual port" : "loopback endpoint")} '{_bridgeEndpoint.DisplayName}'. " +
                   "Any app that opens this endpoint will now see your BT device.");
         }
         finally { _connectInFlight = false; }

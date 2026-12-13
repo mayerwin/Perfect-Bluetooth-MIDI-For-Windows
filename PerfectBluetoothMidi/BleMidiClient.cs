@@ -133,6 +133,20 @@ internal sealed class BleMidiClient : IDisposable
     /// <summary>BLE MAC of the currently-connected device (0 when none).</summary>
     public ulong CurrentAddress => Volatile.Read(ref _currentAddress);
 
+    /// <summary>
+    /// The connected device's own name, or null. Used when the advertisement
+    /// we found it by carried no name (some devices, e.g. the iRig BlueBoard,
+    /// only put it in the scan response). Read-only; never throws.
+    /// </summary>
+    public string? ConnectedDeviceName
+    {
+        get
+        {
+            try { var n = _device?.Name; return string.IsNullOrWhiteSpace(n) ? null : n; }
+            catch { return null; }
+        }
+    }
+
     // Set per-connect by ConnectAsync. False for devices discovered as already
     // paired, where removing the bond would lose the device entirely.
     private bool _removeStaleBond = true;
@@ -1209,7 +1223,11 @@ internal sealed class BleMidiClient : IDisposable
                 {
                     if (args.BluetoothAddress != addr) return;
                     if (Volatile.Read(ref _isConnected) != 0 || CurrentAddress != addr) { StopLostLinkWatcher(); return; }
-                    StopLostLinkWatcher();
+                    // Several advertisements can already be queued when the
+                    // first one stops the watcher; only the one that actually
+                    // stopped it acts. (Resubscribe is guarded anyway; this
+                    // just stops the log line appearing twice.)
+                    if (!StopLostLinkWatcher(w)) return;   // the captured local, not the event sender: CsWinRT may hand us a different wrapper
                     Log?.Invoke("Device is advertising again — resuming the connection.");
                     _ = ResubscribeAfterLinkRestoredAsync();
                 };
@@ -1231,6 +1249,21 @@ internal sealed class BleMidiClient : IDisposable
             if (_lostLinkWatcher is null) return;
             try { _lostLinkWatcher.Stop(); } catch { }
             _lostLinkWatcher = null;
+        }
+    }
+
+    /// <summary>
+    /// Stops <paramref name="expected"/> if it is still the live watcher.
+    /// Returns true only for the caller that actually stopped it.
+    /// </summary>
+    private bool StopLostLinkWatcher(BluetoothLEAdvertisementWatcher expected)
+    {
+        lock (_lostLinkLock)
+        {
+            if (!ReferenceEquals(_lostLinkWatcher, expected)) return false;
+            try { _lostLinkWatcher.Stop(); } catch { }
+            _lostLinkWatcher = null;
+            return true;
         }
     }
 
@@ -1259,10 +1292,15 @@ internal sealed class BleMidiClient : IDisposable
             {
                 if (_characteristic is null || CurrentAddress != addr ||
                     gen != Volatile.Read(ref _connectGeneration)) return;   // torn down / superseded meanwhile
-                ok = await TryEnableNotifyAsync(_characteristic).ConfigureAwait(false);
+                // After a power cycle Windows has already closed the old
+                // handles, so this first try fails with RO_E_CLOSED. That is
+                // expected, not an error: say so plainly instead of logging
+                // the exception. Still try, since a link that MaintainConnection
+                // restored without a power cycle can keep working handles.
+                ok = await TryEnableNotifyAsync(_characteristic, quietIfClosed: true).ConfigureAwait(false);
                 if (!ok)
                 {
-                    Log?.Invoke("Notifications could not be re-enabled on the old handles — re-acquiring them.");
+                    Log?.Invoke("The old connection handles are gone (normal after a power cycle) — re-acquiring them.");
                     try { _characteristic.ValueChanged -= OnValueChanged; } catch { }
                     if (await RebindCharacteristicAsync(addr).ConfigureAwait(false) && _characteristic is not null)
                     {
@@ -1304,7 +1342,7 @@ internal sealed class BleMidiClient : IDisposable
         }
     }
 
-    private async Task<bool> TryEnableNotifyAsync(GattCharacteristic ch)
+    private async Task<bool> TryEnableNotifyAsync(GattCharacteristic ch, bool quietIfClosed = false)
     {
         try
         {
@@ -1313,6 +1351,12 @@ internal sealed class BleMidiClient : IDisposable
             if (status != GattCommunicationStatus.Success)
                 Log?.Invoke($"Re-enable notifications: status={status}.");
             return status == GattCommunicationStatus.Success;
+        }
+        catch (ObjectDisposedException) when (quietIfClosed)
+        {
+            // RO_E_CLOSED: the handles died with the link. Caller explains.
+            if (Diag.Verbose) Log?.Invoke("Re-enable notifications: old handles closed (RO_E_CLOSED).");
+            return false;
         }
         catch (Exception ex)
         {
