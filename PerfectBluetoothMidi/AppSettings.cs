@@ -40,6 +40,16 @@ public sealed class AppSettings
     public string VirtualPortName { get; set; } = "BT-MIDI Bridge";
 
     /// <summary>
+    /// The loopback endpoint the user last picked in the loopback panel, by
+    /// WinMM name. Empty = never picked. Without it every launch fell back to
+    /// the alphabetically first in/out pair, which on a machine with USB MIDI
+    /// gear is often a real device (an Arduino Leonardo, issue #4) rather
+    /// than the loopback. Only written when the USER changes the combo, so a
+    /// launch where the loopback hasn't appeared yet doesn't overwrite it.
+    /// </summary>
+    public string LoopbackPortName { get; set; } = "";
+
+    /// <summary>
     /// When true (default), the app starts a BLE scan on launch and, if it
     /// sees the device whose MAC is in <see cref="LastConnectedMac"/>,
     /// connects to it automatically. If that device isn't advertising

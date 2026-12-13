@@ -61,6 +61,8 @@ public partial class MainWindow : Window
     // Card 1 — loopback panel
     private StackPanel _loopbackPanel  = null!;
     private ComboBox  _portCombo       = null!;
+    /// <summary>True while RefreshVirtualPorts sets the combo, so that isn't saved as the user's choice.</summary>
+    private bool      _settingPortProgrammatically;
     private Button    _refreshPortsBtn = null!;
     private Button    _loopbackHelpBtn = null!;
     private TextBlock _dawHint         = null!;
@@ -725,7 +727,20 @@ public partial class MainWindow : Window
         };
 
         _devicesList.SelectionChanged += (_, _) => UpdateConnectEnable();
-        _portCombo.SelectionChanged   += (_, _) => { UpdateConnectEnable(); UpdateDawHint(); };
+        _portCombo.SelectionChanged   += (_, _) =>
+        {
+            UpdateConnectEnable();
+            UpdateDawHint();
+            if (!_settingPortProgrammatically && _portCombo.SelectedItem is PortPair picked)
+            {
+                var s = AppSettingsStore.Load();
+                if (s.LoopbackPortName != picked.Name)
+                {
+                    s.LoopbackPortName = picked.Name;
+                    AppSettingsStore.Save(s);
+                }
+            }
+        };
 
         _ble.ConnectionChanged += connected =>
         {
@@ -1422,17 +1437,38 @@ public partial class MainWindow : Window
 
         var paired = ins.Keys.Intersect(outs.Keys).OrderBy(n => n).ToList();
         var items = paired.Select(name => new PortPair(name, ins[name], outs[name])).ToList();
-        _portCombo.ItemsSource = items;
+
+        // Programmatic selection below must not be mistaken for the user
+        // picking a port, or the fallback would overwrite the saved choice.
+        _settingPortProgrammatically = true;
+        try
+        {
+            _portCombo.ItemsSource = items;
+            if (items.Count > 0)
+            {
+                // Priority: what's selected now, then the user's saved pick,
+                // then the first in the list.
+                string saved = AppSettingsStore.Load().LoopbackPortName;
+                var preserved = prior is null ? null : items.FirstOrDefault(p => p.Name == prior.Name);
+                var remembered = string.IsNullOrEmpty(saved) ? null : items.FirstOrDefault(p => p.Name == saved);
+                _portCombo.SelectedItem = preserved ?? remembered ?? items[0];
+                if (preserved is null && remembered is null && !string.IsNullOrEmpty(saved))
+                    AppendLog($"Saved loopback endpoint '{saved}' isn't present right now; using '{items[0].Name}' " +
+                              "for this session. Your saved choice is kept and used again once it reappears.");
+            }
+            else
+            {
+                _portCombo.SelectedItem = null;
+            }
+        }
+        finally { _settingPortProgrammatically = false; }
 
         if (items.Count > 0)
         {
-            var preserved = prior is null ? null : items.FirstOrDefault(p => p.Name == prior.Name);
-            _portCombo.SelectedItem = preserved ?? items[0];
             AppendLog($"Found {items.Count} loopback endpoint(s).");
         }
         else
         {
-            _portCombo.SelectedItem = null;
             AppendLog("No loopback endpoints found. Open MIDI Settings and create one — " +
                       "either a MIDI 2.0 UMP pair or a MIDI 1.0 BLOOP — or run:  " +
                       "midi loopback create --root-name \"BT-MIDI Bridge\"");
@@ -1589,7 +1625,7 @@ public partial class MainWindow : Window
         // concurrently with the 15s advertisement scan and is best-effort: a
         // failure here leaves the normal scan untouched. See
         // BleMidiClient.FindPairedDevicesAsync and issue #3.
-        _ = _ble.FindPairedDevicesAsync((addr, name) =>
+        void SweepPaired() => _ = _ble.FindPairedDevicesAsync((addr, name) =>
         {
             Dispatcher.UIThread.Post(() =>
             {
@@ -1624,11 +1660,33 @@ public partial class MainWindow : Window
                 }
             });
         });
+        SweepPaired();
 
+        bool announcedWaiting = false;
         _scanTimer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(15) };
         _scanTimer.Tick += (_, _) =>
         {
             if (Volatile.Read(ref _scanGeneration) != gen) return;
+
+            // Auto-reconnect target not seen yet: keep listening instead of
+            // giving up. The natural routine is "PC boots, app starts, THEN
+            // the player switches the pedalboard on", often minutes later;
+            // a 15 s window made auto-reconnect a coin toss (issue #4,
+            // iRig BlueBoard). The advertisement watcher keeps running, and
+            // the paired sweep is repeated for devices that only show up as
+            // bonded-and-connected. Any Scan/Connect click ends the wait.
+            if (_autoConnectAddr != 0 && !_ble.IsConnected)
+            {
+                if (!announcedWaiting)
+                {
+                    announcedWaiting = true;
+                    AppendLog($"Auto-reconnect: {FormatAddr(_autoConnectAddr)} isn't on yet. " +
+                              "Still listening — switch it on and it will connect by itself.");
+                }
+                SweepPaired();
+                return;
+            }
+
             StopScanInternal();
             int count;
             lock (_foundDevicesLock) count = _foundDevices.Count;
@@ -1639,12 +1697,7 @@ public partial class MainWindow : Window
             // because Connect was never pressed.
             if (count > 0 && !_ble.IsConnected)
                 AppendLog("Select the device above and click Connect to start bridging its MIDI.");
-            if (_autoConnectAddr != 0)
-            {
-                AppendLog($"Auto-reconnect: last device {FormatAddr(_autoConnectAddr)} was not advertising. " +
-                          "Power-cycle the device and click Scan again, or pick another device manually.");
-                _autoConnectAddr = 0;
-            }
+            _autoConnectAddr = 0;   // only reachable once something else is connected
         };
         _scanTimer.Start();
     }
@@ -1703,6 +1756,15 @@ public partial class MainWindow : Window
             if (_devicesList.SelectedIndex >= _foundDevices.Count) return;
             pick = _foundDevices[_devicesList.SelectedIndex];
         }
+
+        // After a link drop IsConnected is false, so this button reads
+        // "Connect", but the bridge and its endpoint from the previous session
+        // are still set up. Acquiring over them leaked the open loopback port
+        // and attached the bridge twice. Tear the old session down first
+        // (both calls are no-ops when nothing is there; ConnectAsync below
+        // ends the old BLE session itself).
+        _bridge.Stop();
+        ReleaseBridgeEndpoint();
 
         bool haveEndpoint = await AcquireBridgeEndpointAsync().ConfigureAwait(true);
         if (!haveEndpoint)

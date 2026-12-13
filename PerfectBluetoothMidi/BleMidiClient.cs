@@ -363,6 +363,9 @@ internal sealed class BleMidiClient : IDisposable
     public async Task<bool> ConnectAsync(ulong bluetoothAddress, int maxAttempts = 20, int retryDelayMs = 500,
                                          bool removeStaleBond = true)
     {
+        // A connect supersedes any resume-after-link-loss still in flight.
+        Interlocked.Increment(ref _connectGeneration);
+        StopLostLinkWatcher();
         _removeStaleBond = removeStaleBond;
         if (!removeStaleBond)
             Log?.Invoke("Keeping the existing Windows pairing for this device (it was found as a paired device, not by advertisement).");
@@ -1088,6 +1091,8 @@ internal sealed class BleMidiClient : IDisposable
 
     public async Task DisconnectAsync()
     {
+        StopLostLinkWatcher();
+
         // Wait for any in-flight send to finish so we don't race with the GATT
         // write handle being torn down underneath it.
         try { await _sendLock.WaitAsync().ConfigureAwait(false); }
@@ -1155,19 +1160,164 @@ internal sealed class BleMidiClient : IDisposable
                 // the link is back.
                 if (Interlocked.Exchange(ref _isConnected, 0) != 0)
                     ConnectionChanged?.Invoke(false);
+                StartLostLinkWatcher(CurrentAddress);
             }
             else if (sender.ConnectionStatus == BluetoothConnectionStatus.Connected)
             {
-                if (Interlocked.Exchange(ref _isConnected, 1) == 0)
-                {
-                    ConnectionChanged?.Invoke(true);
-                    Log?.Invoke("Link re-established.");
-                }
+                // Do NOT just flip the status back to connected. The link
+                // coming back does not mean notifications did: the CCCD
+                // subscription is per-connection unless the device stores it
+                // for a bond, and a device that was power-cycled has forgotten
+                // it either way. Reporting "Connected" here is how the app
+                // showed Connected with no MIDI arriving (issue #4, iRig
+                // BlueBoard switched off and on). Re-subscribe first.
+                if (Volatile.Read(ref _isConnected) == 0)
+                    _ = ResubscribeAfterLinkRestoredAsync();
             }
         }
         catch (Exception ex)
         {
             Log?.Invoke($"ConnectionStatusChanged handler error: {ex.Message}");
+        }
+    }
+
+    private int _resubscribing;
+    /// <summary>Bumped by every ConnectAsync; a resume that sees it change stands down.</summary>
+    private int _connectGeneration;
+    private BluetoothLEAdvertisementWatcher? _lostLinkWatcher;
+    private readonly object _lostLinkLock = new();
+
+    /// <summary>
+    /// MaintainConnection is supposed to bring a dropped link back on its
+    /// own, but after a power cycle it sometimes never does: the device sits
+    /// there advertising and nobody connects (issue #4). A device that is
+    /// advertising is by definition not connected to us, so while the link is
+    /// down we listen for that address and, when it shows up, resume
+    /// ourselves. Bonded devices that stop advertising never trigger this and
+    /// keep relying on MaintainConnection, as before.
+    /// </summary>
+    private void StartLostLinkWatcher(ulong addr)
+    {
+        if (addr == 0) return;
+        lock (_lostLinkLock)
+        {
+            if (_lostLinkWatcher is not null) return;
+            try
+            {
+                var w = new BluetoothLEAdvertisementWatcher { ScanningMode = BluetoothLEScanningMode.Passive };
+                w.Received += (watcher, args) =>
+                {
+                    if (args.BluetoothAddress != addr) return;
+                    if (Volatile.Read(ref _isConnected) != 0 || CurrentAddress != addr) { StopLostLinkWatcher(); return; }
+                    StopLostLinkWatcher();
+                    Log?.Invoke("Device is advertising again — resuming the connection.");
+                    _ = ResubscribeAfterLinkRestoredAsync();
+                };
+                w.Start();
+                _lostLinkWatcher = w;
+                Log?.Invoke("Waiting for the device to come back (it will be reconnected automatically).");
+            }
+            catch (Exception ex)
+            {
+                Log?.Invoke($"Could not start watching for the device to return: {FormatException(ex)}");
+            }
+        }
+    }
+
+    private void StopLostLinkWatcher()
+    {
+        lock (_lostLinkLock)
+        {
+            if (_lostLinkWatcher is null) return;
+            try { _lostLinkWatcher.Stop(); } catch { }
+            _lostLinkWatcher = null;
+        }
+    }
+
+    /// <summary>
+    /// Called when Windows brings a dropped link back on its own
+    /// (MaintainConnection). Re-enables notifications on the existing
+    /// characteristic; if its handles died with the link, re-acquires them;
+    /// if even that fails, runs a full reconnect, which is what the user's
+    /// manual Disconnect + Connect did to recover. Only then reports
+    /// Connected, so the status means "MIDI is flowing", not "radio link up".
+    /// </summary>
+    private async Task ResubscribeAfterLinkRestoredAsync()
+    {
+        if (Interlocked.Exchange(ref _resubscribing, 1) != 0) return;
+        try
+        {
+            ulong addr = CurrentAddress;
+            int gen = Volatile.Read(ref _connectGeneration);
+            if (addr == 0) return;   // user disconnected meanwhile
+            Log?.Invoke("Link re-established. Re-enabling MIDI notifications…");
+
+            bool ok = false;
+            try { await _sendLock.WaitAsync().ConfigureAwait(false); }
+            catch (ObjectDisposedException) { return; }
+            try
+            {
+                if (_characteristic is null || CurrentAddress != addr ||
+                    gen != Volatile.Read(ref _connectGeneration)) return;   // torn down / superseded meanwhile
+                ok = await TryEnableNotifyAsync(_characteristic).ConfigureAwait(false);
+                if (!ok)
+                {
+                    Log?.Invoke("Notifications could not be re-enabled on the old handles — re-acquiring them.");
+                    try { _characteristic.ValueChanged -= OnValueChanged; } catch { }
+                    if (await RebindCharacteristicAsync(addr).ConfigureAwait(false) && _characteristic is not null)
+                    {
+                        _characteristic.ValueChanged += OnValueChanged;
+                        // Rebind replaced _device and does not re-hook this.
+                        _device!.ConnectionStatusChanged += OnConnectionStatusChanged;
+                        ok = await TryEnableNotifyAsync(_characteristic).ConfigureAwait(false);
+                    }
+                }
+            }
+            finally
+            {
+                try { _sendLock.Release(); } catch (ObjectDisposedException) { }
+            }
+
+            if (ok)
+            {
+                StopLostLinkWatcher();
+                lock (_parserLock) { _parser.Reset(); }   // drop any half-parsed packet from before the drop
+                if (Interlocked.Exchange(ref _isConnected, 1) == 0)
+                    ConnectionChanged?.Invoke(true);
+                Log?.Invoke("MIDI notifications re-enabled — bridging again.");
+                return;
+            }
+
+            if (CurrentAddress != addr || gen != Volatile.Read(ref _connectGeneration)) return;   // user acted meanwhile
+            Log?.Invoke("Could not resume on the restored link — reconnecting from scratch.");
+            bool reconnected = await ConnectAsync(addr, maxAttempts: 3, removeStaleBond: _removeStaleBond).ConfigureAwait(false);
+            if (!reconnected)
+                Log?.Invoke("Automatic reconnect failed. Switch the device off and on, or click Disconnect then Connect.");
+        }
+        catch (Exception ex)
+        {
+            Log?.Invoke($"Resume after link loss failed: {FormatException(ex)}");
+        }
+        finally
+        {
+            Volatile.Write(ref _resubscribing, 0);
+        }
+    }
+
+    private async Task<bool> TryEnableNotifyAsync(GattCharacteristic ch)
+    {
+        try
+        {
+            var status = await ch.WriteClientCharacteristicConfigurationDescriptorAsync(
+                GattClientCharacteristicConfigurationDescriptorValue.Notify).AsTask().ConfigureAwait(false);
+            if (status != GattCommunicationStatus.Success)
+                Log?.Invoke($"Re-enable notifications: status={status}.");
+            return status == GattCommunicationStatus.Success;
+        }
+        catch (Exception ex)
+        {
+            Log?.Invoke($"Re-enable notifications: {FormatException(ex)}.");
+            return false;
         }
     }
 
