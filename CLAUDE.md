@@ -131,6 +131,16 @@ The exe is `dist\PerfectBluetoothMidi.exe`. No args = GUI; any recognised CLI fl
 - **Proactive pairing** is done in `ConnectAsync` BEFORE enabling notifications.
   Several devices ignore MIDI on an unencrypted link while still returning
   Success at ATT — so pairing has to happen before we decide things are working.
+- **Just Works first, code-confirmed pairing only on demand**: pairing offers
+  only `ConfirmOnly` at `Encryption` level. Phones/tablets acting as a BLE-MIDI
+  peripheral (an iPhone, reported via Reddit 2026-12-18) accept that bond but
+  keep answering the CCCD write with ATT 0x05 InsufficientAuthentication; the
+  20-attempt connect loop then unpaired and re-paired forever.
+  `EscalateToAuthenticatedPairingAsync` re-pairs with `ConfirmPinMatch` /
+  `DisplayPin` at `EncryptionAndAuthentication` after the SECOND post-pairing
+  0x05, and `_retryIsPointless` stops `ConnectAsync` if even that is refused.
+  Don't offer the code kinds up front: that changes Windows' IO capabilities
+  and could turn silent pairing into a code prompt on devices with a display.
 - **Receive-channel decoupling**: BLE MIDI devices often send on one channel
   (exposed as "Transmit Channel" in the front panel) but receive on a
   *different* channel that isn't exposed in the UI at all. `BleMidiClient.

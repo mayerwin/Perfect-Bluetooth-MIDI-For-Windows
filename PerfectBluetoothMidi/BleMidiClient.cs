@@ -381,6 +381,7 @@ internal sealed class BleMidiClient : IDisposable
         Interlocked.Increment(ref _connectGeneration);
         StopLostLinkWatcher();
         _removeStaleBond = removeStaleBond;
+        _retryIsPointless = false;
         if (!removeStaleBond)
             Log?.Invoke("Keeping the existing Windows pairing for this device (it was found as a paired device, not by advertisement).");
 
@@ -391,6 +392,13 @@ internal sealed class BleMidiClient : IDisposable
 
             bool ok = await TryConnectOnceAsync(bluetoothAddress).ConfigureAwait(false);
             if (ok) return true;
+            if (_retryIsPointless)
+            {
+                Log?.Invoke("Stopped retrying: the device refused the pairing, so another attempt would only ask again. " +
+                            "If it is a phone or tablet: in its Bluetooth settings, forget this PC; then click Connect again " +
+                            "and accept the pairing request on the device, checking that its code matches the one shown here.");
+                return false;
+            }
 
             if (attempt < maxAttempts)
                 await Task.Delay(retryDelayMs).ConfigureAwait(false);
@@ -720,10 +728,17 @@ internal sealed class BleMidiClient : IDisposable
         bool paired = _device!.DeviceInformation.Pairing.IsPaired;
         bool triedPairing = false;
         bool triedStaleRebind = false;
+        // Already paired with a code this session: don't escalate again.
+        bool triedAuthenticated = NeedsAuthenticatedPairing(bluetoothAddress);
+        bool escalated = false;
+        int authRefusalsAfterPairing = 0;
 
         // Up to 4 passes: first unpaired attempt, (optional) pair, re-try,
         // then a final safety retry to ride out any transient failure.
-        for (int attempt = 1; attempt <= 4; attempt++)
+        // Code-confirmed pairing (see EscalateToAuthenticatedPairingAsync)
+        // gets two passes of its own on top.
+        int lastAttempt = 4;
+        for (int attempt = 1; attempt <= lastAttempt; attempt++)
         {
             if (_characteristic is null) return false;
 
@@ -737,11 +752,11 @@ internal sealed class BleMidiClient : IDisposable
                     if (triedPairing) Log?.Invoke("Notifications enabled after pairing.");
                     return true;
                 }
-                Log?.Invoke($"Enable-notifications attempt {attempt}/4: status={cccd}.");
+                Log?.Invoke($"Enable-notifications attempt {attempt}/{lastAttempt}: status={cccd}.");
             }
             catch (Exception ex) when (IsInsufficientSecurity(ex))
             {
-                Log?.Invoke($"Enable-notifications attempt {attempt}/4: {FormatException(ex)} (device wants an encrypted link).");
+                Log?.Invoke($"Enable-notifications attempt {attempt}/{lastAttempt}: {FormatException(ex)} (device wants an encrypted link).");
                 if (!triedPairing)
                 {
                     triedPairing = true;
@@ -753,6 +768,27 @@ internal sealed class BleMidiClient : IDisposable
                     if (!await RebindCharacteristicAsync(bluetoothAddress).ConfigureAwait(false))
                         return false;
                     continue; // retry immediately on the fresh characteristic
+                }
+                if (ex.HResult == E_BLUETOOTH_ATT_INSUFFICIENT_AUTHENTICATION)
+                {
+                    // Bonded, yet still 0x05: the bond must be authenticated.
+                    // Wait for a SECOND refusal, so a device that refuses once
+                    // and then recovers on the plain retry keeps the old path.
+                    if (!triedAuthenticated && ++authRefusalsAfterPairing >= 2)
+                    {
+                        triedAuthenticated = true;
+                        escalated = true;
+                        if (!await EscalateToAuthenticatedPairingAsync(bluetoothAddress).ConfigureAwait(false))
+                            return false;
+                        lastAttempt = attempt + 2;
+                        continue; // retry immediately on the fresh characteristic
+                    }
+                    if (escalated)
+                    {
+                        // Even a code-confirmed bond is refused. Unpairing
+                        // and re-pairing again cannot change that.
+                        _retryIsPointless = true;
+                    }
                 }
             }
             catch (Exception ex) when (IsStaleHandle(ex) && !triedStaleRebind)
@@ -770,7 +806,7 @@ internal sealed class BleMidiClient : IDisposable
                 // Deliberately narrow — devices whose handles survive pairing
                 // (FP-90X, Go:Keys 5) never throw here and keep the fast path.
                 triedStaleRebind = true;
-                Log?.Invoke($"Enable-notifications attempt {attempt}/4: {FormatException(ex)} " +
+                Log?.Invoke($"Enable-notifications attempt {attempt}/{lastAttempt}: {FormatException(ex)} " +
                             "(GATT handles went stale — re-acquiring after pairing).");
                 if (!await RebindCharacteristicAsync(bluetoothAddress).ConfigureAwait(false))
                     return false;
@@ -778,7 +814,7 @@ internal sealed class BleMidiClient : IDisposable
             }
             catch (Exception ex)
             {
-                Log?.Invoke($"Enable-notifications attempt {attempt}/4 threw {FormatException(ex)}.");
+                Log?.Invoke($"Enable-notifications attempt {attempt}/{lastAttempt} threw {FormatException(ex)}.");
             }
 
             // On first attempt, if we're not paired yet, trigger pairing
@@ -796,7 +832,7 @@ internal sealed class BleMidiClient : IDisposable
                 }
             }
 
-            if (attempt < 4) await Task.Delay(300).ConfigureAwait(false);
+            if (attempt < lastAttempt) await Task.Delay(300).ConfigureAwait(false);
         }
 
         Log?.Invoke(
@@ -816,9 +852,8 @@ internal sealed class BleMidiClient : IDisposable
     /// </summary>
     private async Task<bool> PairIfNeededAsync(ulong bluetoothAddress, bool force)
     {
-        _ = bluetoothAddress; // reserved for a possible future re-acquire path here.
-
         if (_device is null) return false;
+        bool authenticated = NeedsAuthenticatedPairing(bluetoothAddress);
         var pairing = _device.DeviceInformation.Pairing;
         if (pairing.IsPaired && !force) return true;
 
@@ -832,18 +867,37 @@ internal sealed class BleMidiClient : IDisposable
             return true;
         }
 
-        Log?.Invoke("Device is not paired yet. Starting pairing (Just Works, encrypted)…");
+        Log?.Invoke(authenticated
+            ? "Device is not paired yet. Starting pairing with a confirmation code — watch for a pairing request on the device…"
+            : "Device is not paired yet. Starting pairing (Just Works, encrypted)…");
 
         var custom = pairing.Custom;
         // BLE MIDI uses Just Works: no passkey, no confirmation UI on the
         // peripheral. We still have to handle PairingRequested to call
         // Accept(), otherwise PairAsync hangs.
+        //
+        // The code-based kinds below are only ever OFFERED in authenticated
+        // mode (see EscalateToAuthenticatedPairingAsync), so for every other
+        // device Windows never raises them and this behaves exactly as before.
         TypedEventHandler<DeviceInformationCustomPairing, DevicePairingRequestedEventArgs>? handler = null;
         handler = (_, args) =>
         {
             try
             {
                 if (args.PairingKind == DevicePairingKinds.ConfirmOnly) args.Accept();
+                else if (authenticated && args.PairingKind == DevicePairingKinds.ConfirmPinMatch)
+                {
+                    // Numeric comparison: the device shows the same code and
+                    // the user confirms it THERE. That confirmation is what
+                    // makes the bond authenticated; we accept our side.
+                    Log?.Invoke($"Pairing code: {args.Pin}. Check that your device shows the same code and confirm it there.");
+                    args.Accept();
+                }
+                else if (authenticated && args.PairingKind == DevicePairingKinds.DisplayPin)
+                {
+                    Log?.Invoke($"Pairing code: {args.Pin}. Enter this code on your device when it asks.");
+                    args.Accept();
+                }
                 else Log?.Invoke($"Pairing requested with kind={args.PairingKind} — not supported for BLE MIDI.");
             }
             catch (Exception ex)
@@ -859,8 +913,12 @@ internal sealed class BleMidiClient : IDisposable
             // Encryption = LE Secure Connections / Legacy Pairing with
             // encryption. "EncryptionAndAuthentication" would require MITM
             // protection which Just-Works can't provide.
-            result = await custom.PairAsync(DevicePairingKinds.ConfirmOnly,
-                                            DevicePairingProtectionLevel.Encryption);
+            result = authenticated
+                ? await custom.PairAsync(DevicePairingKinds.ConfirmOnly | DevicePairingKinds.ConfirmPinMatch |
+                                         DevicePairingKinds.DisplayPin,
+                                         DevicePairingProtectionLevel.EncryptionAndAuthentication)
+                : await custom.PairAsync(DevicePairingKinds.ConfirmOnly,
+                                         DevicePairingProtectionLevel.Encryption);
         }
         catch (Exception ex)
         {
@@ -888,6 +946,70 @@ internal sealed class BleMidiClient : IDisposable
         Log?.Invoke($"Pairing failed: {result.Status}. " +
                     "Try removing the device under Windows Settings → Bluetooth & devices and reconnecting.");
         return false;
+    }
+
+    // ---- Authenticated (code-confirmed) pairing --------------------------
+    //
+    // Just Works gives an encrypted but UNAUTHENTICATED bond. Most BLE-MIDI
+    // peripherals are happy with that. Phones and tablets acting as a BLE-MIDI
+    // peripheral are not: an iPhone (identified by its ANCS/AMS services in a
+    // user's log) kept answering the CCCD write with ATT 0x05
+    // InsufficientAuthentication after a successful Just Works pairing, and
+    // the connect loop then unpaired and re-paired it 20 times over, with a
+    // pairing prompt on the phone each time. ATT 0x05 on a link that is
+    // already bonded means "this attribute needs an authenticated key", so
+    // the fix is to re-pair once with a confirmation code (numeric
+    // comparison), which is also what pairing from Windows Settings does.
+    //
+    // This path is reached only after Just Works pairing succeeded AND the
+    // device still answered 0x05, a combination that previously always ended
+    // in failure, so devices that connect today never take it.
+
+    /// <summary>Addresses that needed code-confirmed pairing this session.</summary>
+    private readonly HashSet<ulong> _authPairingAddrs = new();
+    private bool NeedsAuthenticatedPairing(ulong addr) { lock (_authPairingAddrs) return _authPairingAddrs.Contains(addr); }
+
+    /// <summary>
+    /// Set when retrying the connect cannot help (the device refused even
+    /// code-confirmed pairing). <see cref="ConnectAsync"/> then stops instead
+    /// of unpairing and re-pairing the device over and over.
+    /// </summary>
+    private volatile bool _retryIsPointless;
+
+    /// <summary>
+    /// Drop the unauthenticated bond and pair again with a confirmation code.
+    /// Leaves fresh handles in place on success.
+    /// </summary>
+    private async Task<bool> EscalateToAuthenticatedPairingAsync(ulong bluetoothAddress)
+    {
+        Log?.Invoke("The device accepted the pairing but still refuses MIDI: it wants a pairing confirmed with a code " +
+                    "(typical of phones and tablets). Pairing again with a code…");
+        lock (_authPairingAddrs) _authPairingAddrs.Add(bluetoothAddress);
+
+        try
+        {
+            // Fresh DeviceInformation: _device's snapshot can still say
+            // "not paired" right after pairing.
+            var info = await DeviceInformation.CreateFromIdAsync(_device!.DeviceId).AsTask().ConfigureAwait(false);
+            if (info.Pairing.IsPaired)
+            {
+                var un = await info.Pairing.UnpairAsync().AsTask().ConfigureAwait(false);
+                if (Diag.Verbose) Log?.Invoke($"Unpair before code pairing: {un.Status}.");
+                await Task.Delay(300).ConfigureAwait(false);
+            }
+        }
+        catch (Exception ex)
+        {
+            Log?.Invoke($"Could not remove the previous pairing ({FormatException(ex)}); trying anyway.");
+        }
+
+        if (!await RebindCharacteristicAsync(bluetoothAddress).ConfigureAwait(false)) return false;
+        if (!await PairIfNeededAsync(bluetoothAddress, force: false).ConfigureAwait(false))
+        {
+            _retryIsPointless = true;
+            return false;
+        }
+        return await RebindCharacteristicAsync(bluetoothAddress).ConfigureAwait(false);
     }
 
     /// <summary>
